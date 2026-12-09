@@ -70,62 +70,158 @@ jobs:
           print(f"Validated {len(yaml_files)} YAML file(s).")
           PY
 
-  python-quality-gate:
-    name: Python Quality Gate
+  python-project-discovery:
+    name: Discover Python Projects
     runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.discover.outputs.projects }}
+      has_services: ${{ steps.discover.outputs.has_services }}
+      root_python_files: ${{ steps.discover.outputs.root_python_files }}
+      standalone_tests: ${{ steps.discover.outputs.standalone_tests }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Detect Python files
-        id: detect-python
-        shell: bash
-        run: |
-          python_files="$(git ls-files -- '*.py')"
-          if [[ -n "$python_files" ]]; then
-            echo "has_python=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_python=false" >> "$GITHUB_OUTPUT"
-            echo "No tracked Python files; skipping Python checks."
-          fi
-
       - name: Set up Python
-        if: steps.detect-python.outputs.has_python == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install pinned Python quality tools
-        if: steps.detect-python.outputs.has_python == 'true'
+      - name: Discover service projects and standalone tests
+        id: discover
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import subprocess
+
+          tracked = subprocess.check_output(
+              ["git", "ls-files", "--", "*.py", "services/*/pyproject.toml"],
+              text=True,
+          ).splitlines()
+          python_files = [path for path in tracked if path.endswith(".py")]
+          service_dirs = sorted({
+              "/".join(path.split("/")[:2])
+              for path in python_files
+              if path.startswith("services/") and len(path.split("/")) >= 3
+          })
+          manifests = {
+              path.rsplit("/", 1)[0]
+              for path in tracked
+              if path.startswith("services/") and path.endswith("/pyproject.toml")
+          }
+          missing_manifests = sorted(set(service_dirs) - manifests)
+          if missing_manifests:
+              raise SystemExit(
+                  "Python services must define their own pyproject.toml: "
+                  + ", ".join(missing_manifests)
+              )
+          projects = sorted(manifests)
+          root_python_files = [
+              path for path in python_files if not path.startswith("services/")
+          ]
+          standalone_tests = sorted(
+              path
+              for path in root_python_files
+              if path.endswith(".py")
+              and (
+                  path.rsplit("/", 1)[-1].startswith("test_")
+                  or path.rsplit("/", 1)[-1].endswith("_test.py")
+              )
+          )
+
+          matrix = projects or ["."]
+          print(f"projects={json.dumps(matrix)}")
+          print(f"has_services={str(bool(projects)).lower()}")
+          print(f"root_python_files={json.dumps(root_python_files)}")
+          print(f"standalone_tests={json.dumps(standalone_tests)}")
+          PY
+
+  python-quality-gate:
+    name: Python Quality Gate (${{ matrix.project }})
+    needs: python-project-discovery
+    if: needs.python-project-discovery.outputs.has_services == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.python-project-discovery.outputs.projects) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install service dependencies
         run: |
           python -m pip install --disable-pip-version-check \
-            "ruff==0.11.13" \
-            "mypy==1.15.0" \
-            "pytest==8.3.5" \
-            "pytest-asyncio==0.26.0" \
-            "httpx==0.28.1"
+            -e ".[dev]" \
+            "PyYAML==6.0.2"
 
       - name: Run Ruff lint and format checks
-        if: steps.detect-python.outputs.has_python == 'true'
         run: |
           ruff check .
           ruff format --check .
 
       - name: Run strict mypy type checks
-        if: steps.detect-python.outputs.has_python == 'true'
-        run: mypy --strict .
+        run: mypy --strict app
 
-      - name: Run Python tests
-        if: steps.detect-python.outputs.has_python == 'true'
+      - name: Run service tests
+        run: pytest -v
+
+  standalone-python-tests:
+    name: Standalone Python Tests
+    needs: python-project-discovery
+    if: needs.python-project-discovery.outputs.standalone_tests != '[]' || needs.python-project-discovery.outputs.root_python_files != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pinned Python quality and test tools
+        run: |
+          python -m pip install --disable-pip-version-check \
+            "ruff==0.11.13" \
+            "pytest==8.3.5" \
+            "pytest-asyncio==0.26.0" \
+            "httpx==0.28.1" \
+            "PyYAML==6.0.2"
+
+      - name: Run Ruff on standalone Python files
+        if: needs.python-project-discovery.outputs.root_python_files != '[]'
         shell: bash
         run: |
           set -euo pipefail
-          test_files="$(git ls-files -- '*test*.py')"
-          if [[ -n "$test_files" ]]; then
-            pytest -v
-          else
-            echo "No tracked Python test files; skipping pytest."
-          fi
+          mapfile -t python_files < <(
+            python -c 'import json, os; print("\n".join(json.loads(os.environ["ROOT_PYTHON_FILES"])))'
+          )
+          ruff check "${python_files[@]}"
+          ruff format --check "${python_files[@]}"
+        env:
+          ROOT_PYTHON_FILES: ${{ needs.python-project-discovery.outputs.root_python_files }}
+
+      - name: Run standalone Python tests
+        if: needs.python-project-discovery.outputs.standalone_tests != '[]'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t test_files < <(
+            python -c 'import json, os; print("\n".join(json.loads(os.environ["STANDALONE_TESTS"])))'
+          )
+          pytest -v --import-mode=importlib "${test_files[@]}"
+        env:
+          STANDALONE_TESTS: ${{ needs.python-project-discovery.outputs.standalone_tests }}
 
   node-quality-gate:
     name: Node and TypeScript Quality Gate
@@ -234,10 +330,37 @@ jobs:
     name: All CI Quality Gates Passed
     needs:
       - sanity-and-secrets
+      - python-project-discovery
       - python-quality-gate
+      - standalone-python-tests
       - node-quality-gate
       - compose-gate
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Report successful CI
-        run: echo "All CI quality gates passed."
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for result in \
+            "${{ needs.sanity-and-secrets.result }}" \
+            "${{ needs.python-project-discovery.result }}" \
+            "${{ needs.node-quality-gate.result }}" \
+            "${{ needs.compose-gate.result }}"; do
+            if [[ "$result" != "success" ]]; then
+              echo "::error::A required CI gate failed or was cancelled."
+              exit 1
+            fi
+          done
+
+          for result in \
+            "${{ needs.python-quality-gate.result }}" \
+            "${{ needs.standalone-python-tests.result }}"; do
+            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+              echo "::error::A Python quality gate failed or was cancelled."
+              exit 1
+            fi
+          done
+
+          echo "All CI quality gates passed."
